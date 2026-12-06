@@ -269,12 +269,13 @@ class Handler(BaseHTTPRequestHandler):
                 result['choices'][0]['message']['content']
             ))
 
-        except Exception:
-            self.send(502,{
-                'error':'KI-Anfrage fehlgeschlagen. API-Schluessel, Modell und Guthaben pruefen.'
-            })
-
-ThreadingHTTPServer(
-    ('0.0.0.0',int(os.environ.get('PORT','8000'))),
-    Handler
-).serve_forever()
+        
+            except Exception as e:
+                return self.send(502,{
+                    'connected':False,
+                    'error_type':type(e).__name__,
+                    'http_status':getattr(e,'code',None),
+                    'domain_valid':bool(re.fullmatch(r'[a-z0-9-]+\.myshopify\.com',SHOP)),
+                    'client_id_present':bool(CLIENT_ID),
+                    'client_secret_present':bool(CLIENT_SECRET)
+                })
