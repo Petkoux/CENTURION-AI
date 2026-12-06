@@ -1,59 +1,64 @@
 
-import os
-import json
-import sqlite3
-import secrets
-import base64
-import urllib.request
-import urllib.parse
-import urllib.error
-import re
-import time
-import threading
-
+import os, json, sqlite3, secrets, base64, re, time, threading
+import urllib.request, urllib.parse, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 os.chdir(Path(__file__).resolve().parent)
-
 password = os.environ.get('CENTURION_PASSWORD', '')
 key = os.environ.get('OPENAI_API_KEY', '')
 db = os.environ.get('CENTURION_DB', 'centurion.sqlite3')
-
-if len(password) < 12:
-    raise SystemExit(
-        'CENTURION_PASSWORD mit mindestens 12 Zeichen setzen'
-    )
-
-SHOP = os.environ.get('SHOPIFY_SHOP', '').strip().lower()
-SHOP = SHOP.removeprefix('https://').rstrip('/')
-
+SHOP = os.environ.get('SHOPIFY_SHOP', '').strip().lower().removeprefix('https://').rstrip('/')
 CLIENT_ID = os.environ.get('SHOPIFY_CLIENT_ID', '').strip()
 CLIENT_SECRET = os.environ.get('SHOPIFY_CLIENT_SECRET', '').strip()
-
 API_VERSION = '2026-10'
 
-token_cache = {
-    'token': '',
-    'expires': 0
-}
+if len(password) < 12:
+    raise SystemExit('CENTURION_PASSWORD mit mindestens 12 Zeichen setzen')
 
-token_lock = threading.Lock()
+cache = {'token': '', 'expires': 0}
+lock = threading.Lock()
 
 with sqlite3.connect(db) as c:
-    c.execute(
-        'CREATE TABLE IF NOT EXISTS workspace '
-        '(id INTEGER PRIMARY KEY, data TEXT)'
-    )
+    c.execute('CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY, data TEXT)')
 
 
 class ShopifyError(Exception):
 
-    def __init__(self, stage, status=None, codes=None):
+    def __init__(self, stage, status=None, reason=None, codes=None):
         super().__init__(stage)
         self.stage = stage
         self.status = status
+        self.reason = reason
         self.codes = codes or []
+
+
+def safe_reason(raw):
+
+    s = raw.lower().replace('_', ' ').replace('-', ' ')
+
+    if 'not installed' in s or 'app not installed' in s:
+        return 'App nicht im Shop installiert'
+
+    if 'same organization' in s or 'same organisation' in s or 'shop not permitted' in s or 'not owned' in s:
+        return 'Shop oder Organisation nicht fuer diese Anmeldung zugelassen'
+
+    if 'application cannot be found' in s or 'app not found' in s:
+        return 'Shopify findet die App nicht'
+
+    if 'invalid client' in s or 'client secret' in s or 'invalid api key' in s or 'invalid client credentials' in s:
+        return 'Shopify meldet ein Problem mit den Client-Zugangsdaten'
+
+    if 'unsupported grant' in s or 'grant type' in s or 'grant is not' in s:
+        return 'Shopify meldet ein Problem mit der Anmeldemethode'
+
+    if 'shop not found' in s or 'invalid shop' in s:
+        return 'Shopify findet den Shop nicht'
+
+    if 'access denied' in s or 'unauthorized' in s or 'not authorized' in s:
+        return 'Shopify verweigert die Autorisierung'
+
+    return 'Unbekannte Shopify-Ablehnung; Rohantwort aus Sicherheitsgruenden nicht ausgegeben'
 
 
 def shopify_token():
@@ -64,10 +69,10 @@ def shopify_token():
     if not CLIENT_ID or not CLIENT_SECRET:
         raise ShopifyError('Shopify-Zugangsdaten fehlen')
 
-    with token_lock:
+    with lock:
 
-        if token_cache['expires'] > time.time():
-            return token_cache['token']
+        if cache['expires'] > time.time():
+            return cache['token']
 
         payload = urllib.parse.urlencode({
             'grant_type': 'client_credentials',
@@ -79,7 +84,8 @@ def shopify_token():
             f'https://{SHOP}/admin/oauth/access_token',
             data=payload,
             headers={
-                'Content-Type': 'application/x-www-form-urlencoded'
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Accept': 'application/json'
             }
         )
 
@@ -88,23 +94,31 @@ def shopify_token():
                 result = json.loads(r.read())
 
         except urllib.error.HTTPError as e:
-            raise ShopifyError('Token-Anfrage', e.code) from None
+            reason = safe_reason(
+                e.read(16384).decode('utf-8', errors='replace')
+            )
+            raise ShopifyError(
+                'Token-Anfrage', e.code, reason
+            ) from None
 
         except Exception:
             raise ShopifyError('Token-Verbindung') from None
 
         if not result.get('access_token'):
-            raise ShopifyError('Kein Access Token erhalten')
+            raise ShopifyError(
+                'Kein Access Token erhalten',
+                reason=safe_reason(json.dumps(result))
+            )
 
-        token_cache['token'] = result['access_token']
+        cache['token'] = result['access_token']
 
-        token_cache['expires'] = (
+        cache['expires'] = (
             time.time()
             + int(result.get('expires_in', 3600))
             - 60
         )
 
-        return token_cache['token']
+        return cache['token']
 
 
 def shopify_query(query):
@@ -113,9 +127,7 @@ def shopify_query(query):
 
     req = urllib.request.Request(
         f'https://{SHOP}/admin/api/{API_VERSION}/graphql.json',
-        data=json.dumps({
-            'query': query
-        }).encode(),
+        data=json.dumps({'query': query}).encode(),
         headers={
             'X-Shopify-Access-Token': token,
             'Content-Type': 'application/json'
@@ -127,32 +139,44 @@ def shopify_query(query):
             result = json.loads(r.read())
 
     except urllib.error.HTTPError as e:
-        raise ShopifyError('GraphQL-Anfrage', e.code) from None
+        raise ShopifyError(
+            'GraphQL-Anfrage',
+            e.code,
+            safe_reason(
+                e.read(16384).decode('utf-8', errors='replace')
+            )
+        ) from None
 
     except Exception:
         raise ShopifyError('GraphQL-Verbindung') from None
 
     if result.get('errors'):
 
-        codes = []
+        allowed = {
+            'ACCESS_DENIED',
+            'THROTTLED',
+            'INTERNAL_SERVER_ERROR',
+            'MAX_COST_EXCEEDED',
+            'SHOP_INACTIVE',
+            'undefinedField',
+            'argumentNotAccepted',
+            'variableRequiresValidType'
+        }
 
-        for error in result['errors']:
-            code = error.get('extensions', {}).get(
-                'code', 'UNKNOWN'
-            )
-
-            if isinstance(code, str) and re.fullmatch(
-                r'[A-Za-z0-9_-]{1,80}', code
-            ):
-                codes.append(code)
+        codes = [
+            x.get('extensions', {}).get('code')
+            for x in result['errors']
+            if isinstance(x, dict)
+        ]
 
         raise ShopifyError(
-            'GraphQL-Abfrage fehlgeschlagen',
-            codes=codes
+            'GraphQL-Abfrage',
+            codes=[
+                x if isinstance(x, str) and x in allowed
+                else 'UNKNOWN'
+                for x in codes
+            ]
         )
-
-    if 'data' not in result:
-        raise ShopifyError('Keine Shopify-Daten erhalten')
 
     return result['data']
 
@@ -212,14 +236,15 @@ def shopify_overview():
     """)
 
 
-def shopify_diagnostics(error):
+def diagnostics(e):
 
     return {
         'connected': False,
-        'error_type': type(error).__name__,
-        'stage': getattr(error, 'stage', 'Unbekannter Fehler'),
-        'http_status': getattr(error, 'status', None),
-        'graphql_codes': getattr(error, 'codes', []),
+        'error_type': type(e).__name__,
+        'stage': getattr(e, 'stage', 'Unbekannter Fehler'),
+        'http_status': getattr(e, 'status', None),
+        'shopify_reason': getattr(e, 'reason', None),
+        'graphql_codes': getattr(e, 'codes', []),
         'domain_valid': bool(
             re.fullmatch(r'[a-z0-9-]+\.myshopify\.com', SHOP)
         ),
@@ -232,13 +257,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, status, obj, kind='application/json'):
 
-        if kind == 'application/json':
-            b = json.dumps(
-                obj,
-                ensure_ascii=False
-            ).encode('utf-8')
-        else:
-            b = obj
+        b = (
+            json.dumps(obj, ensure_ascii=False).encode()
+            if kind == 'application/json'
+            else obj
+        )
 
         self.send_response(status)
         self.send_header('Content-Type', kind)
@@ -256,9 +279,10 @@ class Handler(BaseHTTPRequestHandler):
             ('commander:' + password).encode()
         ).decode()
 
-        received = self.headers.get('Authorization', '')
-
-        if secrets.compare_digest(received, expected):
+        if secrets.compare_digest(
+            self.headers.get('Authorization', ''),
+            expected
+        ):
             return True
 
         self.send_response(401)
@@ -271,6 +295,10 @@ class Handler(BaseHTTPRequestHandler):
 
         return False
 
+    def route(self):
+
+        return urllib.parse.urlsplit(self.path).path
+
     def body(self):
 
         n = int(self.headers.get('Content-Length', 0))
@@ -280,16 +308,12 @@ class Handler(BaseHTTPRequestHandler):
 
         return json.loads(self.rfile.read(n))
 
-    def route(self):
-
-        return urllib.parse.urlsplit(self.path).path
-
     def do_HEAD(self):
 
-        if self.route() == '/':
-            self.send(200, {'status': 'online'})
-        else:
-            self.send(404, {'error': 'Nicht gefunden'})
+        self.send(
+            200 if self.route() == '/' else 404,
+            {'status': 'online'}
+        )
 
     def do_GET(self):
 
@@ -328,15 +352,15 @@ class Handler(BaseHTTPRequestHandler):
 
             except Exception as e:
 
-                diagnostic = shopify_diagnostics(e)
+                d = diagnostics(e)
 
                 print(
                     'SHOPIFY DIAGNOSE:',
-                    json.dumps(diagnostic),
+                    json.dumps(d),
                     flush=True
                 )
 
-                return self.send(502, diagnostic)
+                return self.send(502, d)
 
         self.send(404, {
             'error': 'Nicht gefunden'
@@ -356,8 +380,7 @@ class Handler(BaseHTTPRequestHandler):
 
             with sqlite3.connect(db) as c:
                 c.execute(
-                    'INSERT OR REPLACE INTO workspace '
-                    'VALUES (1, ?)',
+                    'INSERT OR REPLACE INTO workspace VALUES (1, ?)',
                     (json.dumps(d, ensure_ascii=False),)
                 )
 
@@ -392,7 +415,6 @@ class Handler(BaseHTTPRequestHandler):
                 'Du bist CENTURION, ein deutschsprachiger '
                 'persoenlicher KI-Assistent. '
                 'Sprich deinen Benutzer mit Commander an. '
-                'Antworte professionell und praezise. '
                 'Antworte als JSON mit reply (Text) '
                 'und entries (Liste). '
                 'Eintraege haben section '
@@ -408,8 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                 'Erfinde keine Shop-Daten. '
                 'Produkt- und Bestelllisten sind begrenzt. '
                 'Bestellbetraege sind keine vollstaendige '
-                'Umsatzstatistik. '
-                'Beachte die verfuegbaren Berechtigungen.'
+                'Umsatzstatistik.'
             )
 
             history = d.get('history', [])
@@ -432,7 +453,6 @@ class Handler(BaseHTTPRequestHandler):
 
             keywords = [
                 'shop',
-                'shopify',
                 'unlimited',
                 'bestell',
                 'umsatz',
@@ -444,13 +464,13 @@ class Handler(BaseHTTPRequestHandler):
                 'einnahmen'
             ]
 
-            if any(word in latest for word in keywords):
+            if any(w in latest for w in keywords):
 
                 try:
                     d['shopify_data'] = shopify_overview()
 
                 except Exception as e:
-                    d['shopify_data'] = shopify_diagnostics(e)
+                    d['shopify_data'] = diagnostics(e)
 
             payload = {
                 'model': os.environ.get(
@@ -505,8 +525,7 @@ class Handler(BaseHTTPRequestHandler):
 
             self.send(502, {
                 'error': 'KI-Anfrage fehlgeschlagen. '
-                         'API-Schluessel, Modell und '
-                         'Guthaben pruefen.'
+                         'API-Schluessel, Modell und Guthaben pruefen.'
             })
 
 
